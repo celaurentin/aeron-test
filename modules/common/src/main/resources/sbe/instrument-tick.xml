@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
+                   package="sbe"
+                   id="1"
+                   version="0"
+                   semanticVersion="5.2"
+                   description="Aeron Trading Platform">
+
+    <types>
+        <composite name="messageHeader"
+                   description="Message identifiers and length of message root">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="templateId"  primitiveType="uint16"/>
+            <type name="schemaId"    primitiveType="uint16"/>
+            <type name="version"     primitiveType="uint16"/>
+        </composite>
+    </types>
+
+    <sbe:message name="InstrumentTick" id="1"
+                 description="Price tick for an instrument">
+        <field name="instrumentId" id="1" type="int32"/>
+        <field name="bidPrice"     id="2" type="double"/>
+        <field name="askPrice"     id="3" type="double"/>
+        <field name="lastPrice"    id="4" type="double"/>
+        <field name="volume"       id="5" type="int64"/>
+        <field name="timestamp"    id="6" type="int64"/>
+    </sbe:message>
+
+</sbe:messageSchema>
