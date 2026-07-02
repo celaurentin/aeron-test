@@ -138,6 +138,21 @@ Switched to live subscription on channel=aeron:ipc streamId=1
 
 This completes in under 5 seconds for a 60-second recording, with no database, no snapshot file, and no dependency on the feed being alive.
 
+### Phase 1 and Phase 2 coexist
+
+Phase 2 is purely evolutionary — it modifies the same three files rather than introducing new processes or modules.
+
+| Component | Phase 1 | Phase 2 change |
+|---|---|---|
+| `MediaDriverProcess` | plain `MediaDriver` | replaced by `ArchivingMediaDriver` — same shared memory, plus segment files written to `/tmp/aeron-archive/` |
+| `FeedProcess` | publishes ticks | same publish loop, plus `AeronArchive.connect()` + `startRecording()` before the loop starts |
+| `PlatformProcess` | subscribes live | same `FragmentHandler` + live subscription, plus a replay block that runs first on startup |
+| `InstrumentState`, `InstrumentRegistry`, `TickGenerator` | unchanged | unchanged |
+
+The live data path after startup is **identical** to Phase 1. Phase 2 only wraps it: the driver persists messages as they flow, the feed tells the archive to record before publishing, and the platform drains the archive through the same handler before switching to the live stream.
+
+Phase 2 also degrades gracefully on first boot — if no recording exists yet, `PlatformProcess` skips replay and proceeds exactly as Phase 1 (`No archive recording found — starting from empty state`). Archive replay only activates from the second run onward.
+
 ---
 
 ## Configuration
