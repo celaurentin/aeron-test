@@ -2,6 +2,8 @@ package feed
 
 import com.typesafe.config.ConfigFactory
 import io.aeron.{Aeron, Publication}
+import io.aeron.archive.client.AeronArchive
+import io.aeron.archive.codecs.SourceLocation
 import org.agrona.concurrent.{BackoffIdleStrategy, UnsafeBuffer}
 import sbe.{InstrumentTickEncoder, MessageHeaderEncoder}
 
@@ -9,10 +11,13 @@ object FeedProcess extends App {
   val config     = ConfigFactory.load()
   val aeronDir   = config.getString("aeron.directory")
   val feedCfg    = config.getConfig("feed")
+  val archiveCfg = config.getConfig("archive")
   val count      = feedCfg.getInt("instruments")
   val rate       = feedCfg.getInt("ticksPerSecond")
   val channel    = feedCfg.getString("channel")
   val streamId   = feedCfg.getInt("streamId")
+  val ctrlChan   = archiveCfg.getString("controlChannel")
+  val ctrlStream = archiveCfg.getInt("controlStreamId")
 
   val headerEncoder = new MessageHeaderEncoder()
   val tickEncoder   = new InstrumentTickEncoder()
@@ -26,10 +31,21 @@ object FeedProcess extends App {
   var running = true
   sys.addShutdownHook { running = false }
 
-  println(s"Connecting to MediaDriver at $aeronDir ...")
-  val aeron       = Aeron.connect(new Aeron.Context().aeronDirectoryName(aeronDir))
-  val publication = aeron.addPublication(channel, streamId)
+  println(s"Connecting to ArchivingMediaDriver at $aeronDir ...")
+  val aeron = Aeron.connect(new Aeron.Context().aeronDirectoryName(aeronDir))
 
+  val archiveCtx = new AeronArchive.Context()
+    .aeronDirectoryName(aeronDir)
+    .controlRequestChannel(ctrlChan)
+    .controlRequestStreamId(ctrlStream)
+    .controlResponseChannel("aeron:ipc")
+    .controlResponseStreamId(ctrlStream + 1)
+
+  val archive = AeronArchive.connect(archiveCtx)
+  archive.startRecording(channel, streamId, SourceLocation.LOCAL)
+  println(s"Archive recording started on channel=$channel streamId=$streamId")
+
+  val publication = aeron.addPublication(channel, streamId)
   println(s"Publishing to channel=$channel streamId=$streamId at $rate ticks/sec")
   println(s"Instruments: $count   Message size: $msgLength bytes")
 
@@ -59,7 +75,7 @@ object FeedProcess extends App {
       var result = publication.offer(buffer, 0, msgLength)
       while (result < 0L && running) {
         if (result == Publication.CLOSED)
-          throw new IllegalStateException(s"Publication closed unexpectedly")
+          throw new IllegalStateException("Publication closed unexpectedly")
         idleStrategy.idle()
         result = publication.offer(buffer, 0, msgLength)
       }
@@ -71,5 +87,6 @@ object FeedProcess extends App {
 
   println(s"Shutting down. Published $totalTicks ticks total.")
   publication.close()
+  archive.close()
   aeron.close()
 }
