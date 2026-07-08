@@ -102,6 +102,14 @@ object PlatformProcess extends App {
     var imageConnected = false
     var replayDone     = false
 
+    // NOTE: completion is detected via imageConnected && replaySub.imageCount() == 0, i.e.
+    // "the replay image connected and has since disconnected." This assumes the replayed
+    // recording has stopped growing (the feed is not actively publishing to it right now).
+    // If the feed is still running when the platform restarts, the recording keeps extending
+    // and imageCount() never drops to 0 — this loop will not exit until the recording stops.
+    // No timeout is implemented. This was observed and confirmed safe-but-silent during
+    // testing: the process stays healthy and keeps ingesting replayed ticks, it just never
+    // prints "Replay complete" or reaches the live subscription until the feed stops recording.
     while (!replayDone && running) {
       val n = replaySub.poll(handler, 256)
       if (!imageConnected && replaySub.imageCount() > 0) {

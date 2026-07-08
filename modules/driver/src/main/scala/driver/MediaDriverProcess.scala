@@ -27,7 +27,8 @@ object MediaDriverProcess extends App {
   // replicationChannel and an archiveClientContext.controlResponseChannel; neither is
   // functionally exercised in this demo (no cross-archive replication), so a private,
   // unused IPC control-response stream (ctrlStream + 100) is used to keep it clearly
-  // out of the way of the streamId=11 control-response/replay range used elsewhere.
+  // out of the way of the streamId=11-13 control-response/replay range used elsewhere
+  // (see the streamId table in README.md's Configuration section for the full map).
   val archiveCtx = new Archive.Context()
     .aeronDirectoryName(aeronDir)
     .archiveDirectoryName(archiveDir)

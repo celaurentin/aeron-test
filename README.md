@@ -169,6 +169,33 @@ Each module reads its own `application.conf` from the classpath. All must agree 
 | `platform.instruments` | `500` | platform |
 | `platform.channel` | `aeron:ipc` | platform |
 | `platform.streamId` | `1` | platform |
+| `archive.directory` | `/tmp/aeron-archive` | driver |
+| `archive.controlChannel` | `aeron:ipc` | driver, feed, platform |
+| `archive.controlStreamId` | `10` | driver, feed, platform |
+| `archive.replayChannel` | `aeron:ipc` | platform |
+| `archive.replayStreamId` | `13` | platform |
+
+### Aeron streamId map (Phase 2)
+
+Six `aeron:ipc` streamIds are in use across the three processes. Some are literal config
+values; others are derived in Scala as `archive.controlStreamId + N` and are **not**
+visible in any `.conf` file. This table is the single source of truth — before adding a
+7th archive-related stream, check here first to avoid a collision:
+
+| streamId | Purpose | Owner / file | Defined as |
+|---|---|---|---|
+| `1` | Live tick stream (feed publishes, platform subscribes) | `feed/application.conf`, `platform/application.conf` (`feed.streamId` / `platform.streamId`) | config literal |
+| `10` | Archive control-request / local control channel | `driver/application.conf`, `feed/application.conf`, `platform/application.conf` (`archive.controlStreamId`) | config literal |
+| `11` | `FeedProcess`'s `AeronArchive.Context.controlResponseStreamId` | `modules/feed/src/main/scala/feed/FeedProcess.scala` | `ctrlStream + 1` |
+| `12` | `PlatformProcess`'s `AeronArchive.Context.controlResponseStreamId` | `modules/platform/src/main/scala/platform/PlatformProcess.scala` | `ctrlStream + 2` |
+| `13` | `PlatformProcess`'s `archive.replayStreamId` (dedicated replay channel) | `platform/application.conf` (`archive.replayStreamId`) | config literal |
+| `110` | `MediaDriverProcess`'s internal `archiveClientContext.controlResponseStreamId` (unused, exists only because disabling the archive's UDP remote control channel requires one) | `modules/driver/src/main/scala/driver/MediaDriverProcess.scala` | `ctrlStream + 100` |
+
+Streams `11`, `12`, and `13` were spread out precisely to avoid collisions between
+`FeedProcess`'s and `PlatformProcess`'s independent archive-client control-response
+streams and the dedicated replay stream (see the in-code comments at each definition
+site for the collision history). Any new archive-related stream should pick a value
+outside `{1, 10, 11, 12, 13, 110}`.
 
 ## SBE Message Format
 
