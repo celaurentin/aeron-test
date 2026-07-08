@@ -2,6 +2,7 @@ package platform
 
 import com.typesafe.config.ConfigFactory
 import io.aeron.Aeron
+import io.aeron.archive.client.{AeronArchive, RecordingDescriptorConsumer}
 import io.aeron.logbuffer.{FragmentHandler, Header}
 import org.agrona.DirectBuffer
 import org.agrona.concurrent.BackoffIdleStrategy
@@ -13,9 +14,14 @@ object PlatformProcess extends App {
   val config      = ConfigFactory.load()
   val aeronDir    = config.getString("aeron.directory")
   val platformCfg = config.getConfig("platform")
+  val archiveCfg  = config.getConfig("archive")
   val count       = platformCfg.getInt("instruments")
   val channel     = platformCfg.getString("channel")
   val streamId    = platformCfg.getInt("streamId")
+  val ctrlChan    = archiveCfg.getString("controlChannel")
+  val ctrlStream  = archiveCfg.getInt("controlStreamId")
+  val replayChan  = archiveCfg.getString("replayChannel")
+  val replayStream = archiveCfg.getInt("replayStreamId")
 
   val registry      = InstrumentRegistry.generate(count)
   val stateMap      = mutable.HashMap.empty[Int, InstrumentState]
@@ -25,13 +31,22 @@ object PlatformProcess extends App {
   val idleStrategy  = new BackoffIdleStrategy(100, 10, 1L, 1_000_000L)
 
   val handler: FragmentHandler = (buffer: DirectBuffer, offset: Int, _: Int, _: Header) => {
-    tickDecoder.wrapAndApplyHeader(buffer, offset, headerDecoder)
+    // NOTE (deviation from brief, same class of issue as task-8-report.md's wrapAndApplyHeader
+    // finding): the generated MessageHeaderDecoder.wrap only has a 2-arg (buffer, offset)
+    // overload, not the brief's literal 4-arg wrap(buffer, offset, ENCODED_LENGTH, 0) — that
+    // call would not compile. The 2-arg wrap plus explicit tickDecoder.wrap below (using
+    // headerDecoder.blockLength()/version()) is equivalent and is what's used here.
+    headerDecoder.wrap(buffer, offset)
+    tickDecoder.wrap(
+      buffer,
+      offset + MessageHeaderDecoder.ENCODED_LENGTH,
+      headerDecoder.blockLength(),
+      headerDecoder.version()
+    )
     val id = tickDecoder.instrumentId()
     stateMap.get(id) match {
-      case Some(existing) =>
-        stateMap.update(id, existing.applyTick(tickDecoder))
-      case None =>
-        stateMap.update(id, InstrumentState.fromTick(tickDecoder, registry))
+      case Some(existing) => stateMap.update(id, existing.applyTick(tickDecoder))
+      case None           => stateMap.update(id, InstrumentState.fromTick(tickDecoder, registry))
     }
     metrics.ticksProcessed += 1
     metrics.instrumentsAlive = stateMap.size
@@ -40,19 +55,79 @@ object PlatformProcess extends App {
   var running = true
   sys.addShutdownHook { running = false }
 
-  println(s"Connecting to MediaDriver at $aeronDir ...")
-  val aeron        = Aeron.connect(new Aeron.Context().aeronDirectoryName(aeronDir))
-  val subscription = aeron.addSubscription(channel, streamId)
+  println(s"Connecting to ArchivingMediaDriver at $aeronDir ...")
+  val aeron = Aeron.connect(new Aeron.Context().aeronDirectoryName(aeronDir))
 
-  println(s"Subscribed to channel=$channel streamId=$streamId")
-  println("stateMap starts EMPTY — instruments materialize on first tick received")
+  // NOTE (deviation from brief, mirrors task-9-report.md reasoning): the brief's literal
+  // controlResponseStreamId(ctrlStream + 1) = 11 collides with archive.replayStreamId = 11
+  // (this process's own tick-replay subscription would land on the same aeron:ipc stream
+  // as its archive-client control-response subscription — two incompatible frame formats on
+  // one stream). It would *also* collide with FeedProcess's control-response stream, which is
+  // independently ctrlStream + 1 = 11 (see feed/FeedProcess.scala), when both processes run
+  // concurrently against the same Archive, as they do in the Phase 2 integration test.
+  // We use ctrlStream + 2 = 12 for PlatformProcess's archive-client control-response stream,
+  // leaving replayStreamId = 11 as a dedicated, collision-free replay-only stream.
+  val archiveCtx = new AeronArchive.Context()
+    .aeronDirectoryName(aeronDir)
+    .controlRequestChannel(ctrlChan)
+    .controlRequestStreamId(ctrlStream)
+    .controlResponseChannel("aeron:ipc")
+    .controlResponseStreamId(ctrlStream + 2)
+
+  val archive = AeronArchive.connect(archiveCtx)
+
+  // ── Phase 2: replay archived ticks before going live ──────────────────────
+  var latestRecordingId = -1L
+  archive.listRecordingsForUri(
+    0L, 100, channel, streamId,
+    new RecordingDescriptorConsumer {
+      override def onRecordingDescriptor(
+        controlSessionId: Long, correlationId: Long, recordingId: Long,
+        startTimestamp: Long, stopTimestamp: Long, startPosition: Long, stopPosition: Long,
+        initialTermId: Int, segmentFileLength: Int, termBufferLength: Int, mtuLength: Int,
+        sessionId: Int, recStreamId: Int, strippedChannel: String, originalChannel: String,
+        sourceIdentity: String): Unit = latestRecordingId = recordingId
+    }
+  )
+
+  if (latestRecordingId >= 0L) {
+    println(s"Found recordingId=$latestRecordingId — replaying from position 0 ...")
+    archive.startReplay(latestRecordingId, 0L, AeronArchive.NULL_LENGTH, replayChan, replayStream)
+
+    val replaySub      = aeron.addSubscription(replayChan, replayStream)
+    var imageConnected = false
+    var replayDone     = false
+
+    while (!replayDone && running) {
+      val n = replaySub.poll(handler, 256)
+      if (!imageConnected && replaySub.imageCount() > 0) {
+        imageConnected = true
+        println("Replay image connected — draining history ...")
+      }
+      if (imageConnected && replaySub.imageCount() == 0) {
+        replayDone = true
+      }
+      idleStrategy.idle(n)
+    }
+
+    replaySub.close()
+    println(s"Replay complete. stateMap has ${stateMap.size} instruments materialized.")
+  } else {
+    println("No archive recording found — starting from empty state (first run).")
+  }
+  // ── end Phase 2 replay ────────────────────────────────────────────────────
+
+  val subscription = aeron.addSubscription(channel, streamId)
+  println(s"Switched to live subscription on channel=$channel streamId=$streamId")
+  println("stateMap starts EMPTY on first run — instruments materialize on first tick received")
 
   while (running) {
-    val count = subscription.poll(handler, 256)
-    idleStrategy.idle(count)
+    val n = subscription.poll(handler, 256)
+    idleStrategy.idle(n)
     metrics.maybePrint()
   }
 
   subscription.close()
+  archive.close()
   aeron.close()
 }
