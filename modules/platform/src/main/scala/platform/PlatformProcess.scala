@@ -59,14 +59,18 @@ object PlatformProcess extends App {
   val aeron = Aeron.connect(new Aeron.Context().aeronDirectoryName(aeronDir))
 
   // NOTE (deviation from brief, mirrors task-9-report.md reasoning): the brief's literal
-  // controlResponseStreamId(ctrlStream + 1) = 11 collides with archive.replayStreamId = 11
-  // (this process's own tick-replay subscription would land on the same aeron:ipc stream
-  // as its archive-client control-response subscription — two incompatible frame formats on
-  // one stream). It would *also* collide with FeedProcess's control-response stream, which is
-  // independently ctrlStream + 1 = 11 (see feed/FeedProcess.scala), when both processes run
-  // concurrently against the same Archive, as they do in the Phase 2 integration test.
-  // We use ctrlStream + 2 = 12 for PlatformProcess's archive-client control-response stream,
-  // leaving replayStreamId = 11 as a dedicated, collision-free replay-only stream.
+  // controlResponseStreamId(ctrlStream + 1) = 11 collides with FeedProcess's own
+  // control-response stream, which is independently ctrlStream + 1 = 11
+  // (see feed/FeedProcess.scala), when both processes run concurrently against the same
+  // Archive, as they do in the Phase 2 integration test. We use ctrlStream + 2 = 12 for
+  // PlatformProcess's archive-client control-response stream instead.
+  //
+  // Post-review fix: archive.replayStreamId was also bumped from 11 to 13 (see
+  // application.conf) because 11 collides with FeedProcess's control-response stream above —
+  // an Aeron IPC Subscription fans in all Images matching a channel+streamId regardless of
+  // publisher, so if FeedProcess were still running when PlatformProcess opened its replay
+  // Subscription on stream 11, replay would receive archive control-response frames
+  // interleaved with SBE InstrumentTick frames. Stream 13 is dedicated and collision-free.
   val archiveCtx = new AeronArchive.Context()
     .aeronDirectoryName(aeronDir)
     .controlRequestChannel(ctrlChan)
